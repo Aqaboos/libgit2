@@ -1,0 +1,126 @@
+name: Validate Documentation Hardening
+
+on:
+  push:
+    branches: [ hosted-docs-validation ]
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    outputs:
+      changes: ${{ steps.patch.outputs.changes }}
+    steps:
+    - name: Check out source repository
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Check out documentation repository
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: libgit2/www.libgit2.org
+        ref: main
+        path: www
+        persist-credentials: false
+    - name: Prepare branches
+      run: |
+        for a in main $(git branch -r --list 'origin/maint/*' | sed -e "s/^  origin\///"); do
+          if [ "$(git rev-parse --abbrev-ref HEAD)" != "${a}" ]; then
+            git branch --track "$a" "origin/$a"
+          fi
+        done
+      working-directory: source
+    - name: Generate documentation
+      run: |
+        npm install
+        ./generate --verbose ../.. ../../../www/docs
+      working-directory: source/script/api-docs
+    - name: Create documentation patch
+      id: patch
+      run: |
+        set -euo pipefail
+
+        git add --all -- docs
+        if git diff --cached --quiet -- docs; then
+          echo "changes=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        git diff --cached --no-renames --binary --full-index -- docs > "$GITHUB_WORKSPACE/documentation.patch"
+        test -s "$GITHUB_WORKSPACE/documentation.patch"
+        echo "changes=true" >> "$GITHUB_OUTPUT"
+      working-directory: www
+    - name: Upload documentation patch
+      if: steps.patch.outputs.changes == 'true'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: documentation-patch
+        path: documentation.patch
+        if-no-files-found: error
+        retention-days: 1
+
+  validate:
+    needs: generate
+    if: needs.generate.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download documentation patch
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: documentation-patch
+        path: artifact
+    - name: Check out documentation repository for validation
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: libgit2/www.libgit2.org
+        ref: main
+        path: docs-base
+        persist-credentials: false
+    - name: Validate documentation patch
+      env:
+        PATCH_PATH: ${{ github.workspace }}/artifact/documentation.patch
+      run: |
+        set -euo pipefail
+
+        test -s "$PATCH_PATH"
+        git apply --index --check "$PATCH_PATH"
+        git apply --index "$PATCH_PATH"
+
+        changed=false
+        while IFS= read -r -d '' path; do
+          changed=true
+
+          case "$path" in
+            docs/*) ;;
+            *) exit 1 ;;
+          esac
+
+          case "/$path/" in
+            */../*|*/./*|*/.git/*|*/.gitmodules/*) exit 1 ;;
+          esac
+        done < <(git diff --cached --no-renames --name-only -z)
+
+        test "$changed" = true
+
+        invalid_modes="$(git ls-files -s -- docs | awk '$1 != "100644" && $1 != "100755"')"
+        test -z "$invalid_modes"
+        git ls-files --error-unmatch docs >/dev/null
+        sha256sum "$PATCH_PATH"
+      working-directory: docs-base
+
+  result:
+    if: always()
+    needs: [ generate, validate ]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require successful hosted validation
+      env:
+        GENERATE_RESULT: ${{ needs.generate.result }}
+        VALIDATE_RESULT: ${{ needs.validate.result }}
+      run: |
+        test "$GENERATE_RESULT" = success
+        test "$VALIDATE_RESULT" = success -o "$VALIDATE_RESULT" = skipped
